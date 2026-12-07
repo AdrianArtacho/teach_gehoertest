@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 
+from pdf_export import export_pdfs, pdf_options
+
 try:
     import yaml
 except ImportError:
@@ -93,14 +95,17 @@ def section_arguments(section: str, values: dict) -> list[str]:
     return args
 
 
-def generate(config_path: Path, profile_name: str | None = None) -> list[Path]:
+def generate(config_path: Path, profile_name: str | None = None, *,
+             pdf: bool | None = None, musescore: str | None = None) -> list[Path]:
     config_path = config_path.resolve()
     cfg = apply_profile(load_cfg(config_path), profile_name)
-    unknown = set(cfg) - {"outdir", "seed", "what", "inputs", "worksheet", "profiles", *SECTIONS}
+    unknown = set(cfg) - {"outdir", "seed", "what", "inputs", "worksheet", "profiles", "pdf", *SECTIONS}
     if unknown:
         raise ValueError(f"Unknown configuration settings: {', '.join(sorted(unknown))}")
     if cfg.get("what", "all") != "all":
         raise ValueError("what must be 'all'; select sections using inputs")
+    render_options = pdf_options(cfg.get("pdf"), config_path.parent,
+                                 enabled=pdf, musescore=musescore)
     seed = cfg.get("seed")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         raise ValueError("seed must be an integer")
@@ -158,10 +163,19 @@ def generate(config_path: Path, profile_name: str | None = None) -> list[Path]:
                 worksheet_command.extend(section_arguments("scales", prompt_options))
             subprocess.run(worksheet_command, check=True)
             written.extend([solution.name, student.name])
-        # A failed generator never replaces previous output. Leave unrelated files alone.
+        pdfs = export_pdfs([stage / name for name in written], render_options)
+        # Refreshing XML invalidates prior PDFs for those sections and any bundle.
+        # Compute known stale names before extending the list of new files.
+        stale_pdfs = {str(Path(name).with_suffix(".pdf")) for name in written}
+        stale_pdfs.update({"Hoeren_arbeitsblatt.pdf", "Hoeren_loesungen.pdf"})
+        stale_pdfs.difference_update(path.name for path in pdfs)
+        written.extend(path.name for path in pdfs)
+        # A failed generator or renderer never changes previous output.
         outdir.mkdir(parents=True, exist_ok=True)
         for name in written:
             os.replace(stage / name, outdir / name)
+        for name in stale_pdfs:
+            (outdir / name).unlink(missing_ok=True)
     return [outdir / name for name in written]
 
 
@@ -169,9 +183,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--profile")
+    pdf_group = parser.add_mutually_exclusive_group()
+    pdf_group.add_argument("--pdf", dest="pdf", action="store_true", default=None,
+                           help="Also export individual and combined PDFs using MuseScore")
+    pdf_group.add_argument("--no-pdf", dest="pdf", action="store_false",
+                           help="Generate MusicXML only, overriding the YAML PDF setting")
+    parser.add_argument("--musescore", help="MuseScore converter executable path or command")
     args = parser.parse_args()
     try:
-        outputs = generate(args.config, args.profile)
+        outputs = generate(args.config, args.profile, pdf=args.pdf, musescore=args.musescore)
     except (ValueError, yaml.YAMLError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Generation failed: {error}\nPrevious output files were preserved.\n")
     except OSError as error:

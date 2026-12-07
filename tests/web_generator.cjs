@@ -615,6 +615,8 @@ const root = path.resolve(__dirname, "..");
               `${name}: pitch child order wrong`,
             );
         }
+      // Musical/XML regression checks stay independent of the optional engraving engine.
+      $("#include-pdf").checked = false;
       await generateAllFlow();
       check(
         document.querySelectorAll("#downloads a").length === 8,

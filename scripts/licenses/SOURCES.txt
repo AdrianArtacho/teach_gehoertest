@@ -1,0 +1,10 @@
+Notices for font outlines bundled by OpenSheetMusicDisplay/VexFlow:
+
+Bravura: https://github.com/steinbergmedia/bravura/blob/master/LICENSE.txt
+Petaluma: https://github.com/steinbergmedia/petaluma/blob/master/redist/OFL.txt
+Gonville: designed by Simon Tatham, https://www.chiark.greenend.org.uk/~sgtatham/gonville/
+The upstream author permits unrestricted use of the Gonville font outlines.
+
+These notice files are checked in so building the vendor directory needs no
+additional network access after npm ci. npm package licenses are copied from
+their pinned installations by scripts/build-vendor.cjs.

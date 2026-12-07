@@ -2,9 +2,18 @@
   "name": "teach-gehoertest",
   "private": true,
   "scripts": {
-    "test:web": "node tests/web_generator.cjs"
+    "test:web": "node tests/web_generator.cjs",
+    "test:pdf": "node tests/web_pdf.cjs",
+    "build:vendor": "node scripts/build-vendor.cjs"
   },
   "devDependencies": {
-    "playwright": "1.57.0"
+    "pdf-lib": "1.17.1",
+    "playwright": "1.57.0",
+    "vexflow": "1.2.93"
+  },
+  "dependencies": {
+    "jspdf": "4.2.1",
+    "opensheetmusicdisplay": "3.0.0",
+    "svg2pdf.js": "2.9.0"
   }
 }

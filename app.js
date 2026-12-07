@@ -49,9 +49,15 @@ async function getTemplateText(inputId, key) {
     `Missing ${key} template. Upload an uncompressed MusicXML file.`,
   );
 }
-function prepareDownload(filename, text) {
+function prepareDownload(filename, content) {
   const url = URL.createObjectURL(
-    new Blob([text], { type: "application/vnd.recordare.musicxml+xml" }),
+    content instanceof Blob
+      ? content
+      : new Blob([content], {
+          type: filename.endsWith(".pdf")
+            ? "application/pdf"
+            : "application/vnd.recordare.musicxml+xml",
+        }),
   );
   const wrap = document.createElement("div");
   wrap.className =
@@ -64,7 +70,7 @@ function prepareDownload(filename, text) {
   wrap.append(a);
   return { url, wrap };
 }
-function publishDownloads(files, replaceAll = false) {
+function publishDownloads(files, replaceAll = false, removeNames = []) {
   const prepared = new Map();
   try {
     for (const [filename, text] of files)
@@ -74,7 +80,7 @@ function publishDownloads(files, replaceAll = false) {
     throw error;
   }
   for (const [name, item] of downloads)
-    if (replaceAll || prepared.has(name)) {
+    if (replaceAll || prepared.has(name) || removeNames.includes(name)) {
       URL.revokeObjectURL(item.url);
       item.wrap.remove();
       downloads.delete(name);
@@ -156,9 +162,12 @@ const sections = {
   chords: { generate: generateChords, gather: gatherChords, mode: "chords" },
   rhythm: { generate: generateRhythms, gather: gatherRhythms, mode: "rhythms" },
 };
-async function prepareSection(key) {
+async function prepareSection(key, settings) {
   const section = sections[key],
-    opts = { ...gatherGlobal(), ...section.gather(), stats: {} };
+    opts = {
+      ...(settings || { ...gatherGlobal(), ...section.gather() }),
+      stats: {},
+    };
   const text = await getTemplateText(`tpl-${key}`, key);
   const result = section.generate(text, opts);
   const worksheet = makeArbeitsblatt(result, section.mode);
@@ -171,9 +180,38 @@ async function prepareSection(key) {
     key,
   };
 }
+async function addSectionPDFs(result) {
+  status(`Rendering ${result.key} PDFs…`);
+  const [solution, student] = result.files;
+  const solutionPages = await renderScorePages(solution[1]);
+  const studentPages = await renderScorePages(student[1]);
+  result.files.push(
+    [
+      solution[0].replace(/\.musicxml$/, ".pdf"),
+      await createPDF(solutionPages, {
+        title: `Hören und Notieren: ${result.key} – Lösungen`,
+      }),
+    ],
+    [
+      student[0].replace(/\.musicxml$/, ".pdf"),
+      await createPDF(studentPages, {
+        title: `Hören und Notieren: ${result.key} – Arbeitsblatt`,
+      }),
+    ],
+  );
+  result.pdfPages = { solution: solutionPages, student: studentPages };
+}
 async function generateSectionFlow(key) {
+  const includePDF = $("#include-pdf").checked;
   const result = await prepareSection(key);
-  publishDownloads(result.files);
+  if (includePDF) await addSectionPDFs(result);
+  // Combined PDFs and PDFs from a previous run must never describe a different set.
+  publishDownloads(result.files, false, [
+    "Hoeren_arbeitsblatt.pdf",
+    "Hoeren_loesungen.pdf",
+    `Hoeren_${key}.pdf`,
+    `Hoeren_${key}_arbeitsblatt.pdf`,
+  ]);
   status(
     `${key}: ${result.stats.changed} exercises/notes generated.${result.stats.adjusted ? ` Adjusted ${result.stats.adjusted} base accidentals to satisfy the settings.` : ""} Files ready below.`,
   );
@@ -192,16 +230,43 @@ function generateRhythmFlow() {
   return generateSectionFlow("rhythm");
 }
 async function generateAllFlow() {
+  const includePDF = $("#include-pdf").checked;
+  const global = gatherGlobal();
+  const settings = Object.fromEntries(
+    Object.entries(sections).map(([key, section]) => [
+      key,
+      { ...global, ...section.gather() },
+    ]),
+  );
   const ready = [];
   for (const key of Object.keys(sections))
-    ready.push(await prepareSection(key));
-  publishDownloads(
-    ready.flatMap((r) => r.files),
-    true,
-  );
+    ready.push(await prepareSection(key, settings[key]));
+  const combined = [];
+  if (includePDF) {
+    for (const result of ready) await addSectionPDFs(result);
+    status("Combining worksheet and solution PDFs…");
+    combined.push(
+      [
+        "Hoeren_arbeitsblatt.pdf",
+        await createPDF(
+          ready.flatMap((r) => r.pdfPages.student),
+          { title: "Hören und Notieren – Arbeitsblatt" },
+        ),
+      ],
+      [
+        "Hoeren_loesungen.pdf",
+        await createPDF(
+          ready.flatMap((r) => r.pdfPages.solution),
+          { title: "Hören und Notieren – Lösungen" },
+        ),
+      ],
+    );
+  }
+  const files = [...combined, ...ready.flatMap((r) => r.files)];
+  publishDownloads(files, true);
   const adjusted = ready.find((r) => r.key === "intervals").stats.adjusted;
   status(
-    `All eight files are ready below.${adjusted ? ` Adjusted ${adjusted} interval base accidentals to satisfy the settings.` : ""}`,
+    `All ${files.length} files are ready below.${adjusted ? ` Adjusted ${adjusted} interval base accidentals to satisfy the settings.` : ""}`,
   );
   return ready;
 }
@@ -209,10 +274,11 @@ let busy = false;
 async function runGeneration(fn) {
   if (busy) return;
   busy = true;
-  const buttons = Array.from(
-    document.querySelectorAll('button[id^="btn-gen-"]'),
+  const controls = Array.from(
+    document.querySelectorAll("main button, main input, main select"),
   );
-  buttons.forEach((b) => (b.disabled = true));
+  const previousDisabled = controls.map((control) => control.disabled);
+  controls.forEach((control) => (control.disabled = true));
   status("Generating and validating…");
   try {
     await fn();
@@ -222,7 +288,9 @@ async function runGeneration(fn) {
     );
   } finally {
     busy = false;
-    buttons.forEach((b) => (b.disabled = false));
+    controls.forEach(
+      (control, index) => (control.disabled = previousDisabled[index]),
+    );
   }
 }
 for (const key of Object.keys(sections))

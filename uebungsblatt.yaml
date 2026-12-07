@@ -1,6 +1,11 @@
 outdir: OUT
 seed: 42
 what: all
+pdf:
+  enabled: false # Enable with --pdf, or set true for every run.
+  combine: true
+  timeout: 180
+  # musescore: /Applications/MuseScore 4.app
 inputs:
   scales: sibelius/Hoeren_scales.musicxml
   intervals: sibelius/Hoeren_intervals.musicxml

@@ -108,6 +108,19 @@
             class="w-full border rounded px-3 py-2"
             placeholder="e.g. 42"
           />
+          <label class="flex items-center gap-2 mt-4 text-sm">
+            <input
+              id="include-pdf"
+              type="checkbox"
+              checked
+              class="accent-indigo-600"
+            />
+            <span>Create PDFs as well</span>
+          </label>
+          <p class="text-xs text-slate-500 mt-2">
+            Individual PDFs plus a combined worksheet and solutions when you
+            generate all sections.
+          </p>
         </div>
 
         <div class="bg-white rounded-2xl shadow p-4">
@@ -324,14 +337,15 @@
         <h2 class="font-semibold text-lg mb-3">Downloads</h2>
         <p class="text-xs text-slate-500 mb-3">
           Choose a file below after generation. Solution scores show the
-          answers; Arbeitsblatt files hide them while retaining playback. Use
-          PDF or print for a test without recoverable answers.
+          answers; Arbeitsblatt PDFs contain only the student prompts. MusicXML
+          files remain editable and retain playback, including hidden answers.
         </p>
         <div id="downloads" class="grid md:grid-cols-2 gap-3 text-sm"></div>
       </section>
     </main>
 
     <script src="generator.js"></script>
+    <script src="pdf-renderer.js"></script>
     <script src="app.js"></script>
 
     <footer class="max-w-6xl mx-auto px-6 pb-10">

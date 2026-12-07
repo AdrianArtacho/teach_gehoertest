@@ -5,12 +5,16 @@ chords, and rhythm from MusicXML templates.
 
 [Open the web generator](https://AdrianArtacho.github.io/teach_gehoertest/).
 The web app runs locally in the browser; uploaded scores are not sent to a server.
+Leave **Create PDFs as well** enabled to download printable PDFs alongside the
+editable MusicXML. **Generate ALL** also creates a combined student worksheet and
+a combined solution booklet. PDF rendering may take a few seconds.
 To use it from a checkout, run `python3 -m http.server 8000` and open
 `http://localhost:8000`. The older single-file HTML URL redirects to `index.html`.
 
 ## Python quick start
 
-Requires Python 3.10+ and PyYAML. No notation application is needed for generation.
+Requires Python 3.10+. Install the dependencies below. MusicXML generation needs
+no notation application; local PDF export additionally requires MuseScore Studio 4.
 
 ```bash
 python3 -m venv .venv
@@ -18,6 +22,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 python uebungsblatt_cli.py --config uebungsblatt.yaml
 python uebungsblatt_cli.py --config uebungsblatt.yaml --profile EC8
+# Also render individual PDFs and combined worksheet/solution booklets:
+python uebungsblatt_cli.py --config uebungsblatt.yaml --profile EC8 --pdf
 ```
 
 Open the resulting MusicXML in MuseScore, Sibelius, Dorico, or another compatible
@@ -31,14 +37,37 @@ these pairs in `OUT/`:
 | `Hoeren_chords.musicxml` | `Hoeren_chords_arbeitsblatt.musicxml` |
 | `Hoeren_rhythm.musicxml` | `Hoeren_rhythm_arbeitsblatt.musicxml` |
 
+With PDF output enabled, each MusicXML gets a PDF with the same filename stem.
+`Hoeren_arbeitsblatt.pdf` combines the student sheets and `Hoeren_loesungen.pdf`
+combines the solutions, in scales, intervals, chords, rhythm order. Local bundles
+contain the sections selected for that run.
+
+The Python exporter calls MuseScore automatically, using its MusicXML import and
+PDF engraving. It detects a standard installation or a command on `PATH`. To
+choose another installation, use `--musescore "/path/to/executable"` or set the
+`MUSESCORE_PATH` environment variable. On macOS, the application bundle also works:
+
+```bash
+python uebungsblatt_cli.py --config uebungsblatt.yaml --pdf --musescore "/Applications/MuseScore 4.app"
+```
+
+The browser uses a bundled OpenSheetMusicDisplay renderer and creates vector PDFs
+without MuseScore or a server. Its spacing and page breaks can differ from
+MuseScore. Use the local exporter when you want MuseScore's engraving. MusicXML
+remains available in either workflow. If browser PDF rendering fails, turn off
+**Create PDFs as well** to generate MusicXML separately.
+
 The solution contains the visible answers. Student sheets keep scale anchors,
 interval starting notes, and chord bass prompts; rhythm student sheets are blank.
 The default `hide` mode preserves playback and hidden answer data. Distribute PDF
 or printed worksheets when students should not be able to reveal that data.
 
-All sections are generated in a temporary directory before the CLI replaces its
-output files. A generation failure preserves the previous set; unrelated files
-are never deleted. Files for omitted sections are left alone. Filesystem failures
+All sections, including requested PDFs, are generated and validated in a temporary
+directory before the CLI replaces its output files. A generation or PDF conversion
+failure preserves the previous set; unrelated files are never deleted.
+A successful MusicXML-only run removes older PDFs for the
+regenerated sections and old combined bundles. Files for omitted sections are
+left alone. Disabling `pdf.combine` removes old combined bundles. Filesystem failures
 during the final replacement are not a transactional rollback of the whole set.
 
 ## Configuration
@@ -50,6 +79,11 @@ an error instead of silently falling back. Omit an input to skip that section.
 ```yaml
 outdir: OUT
 seed: 42
+pdf:
+  enabled: false  # --pdf enables it for one run; --no-pdf overrides true
+  combine: true
+  timeout: 180    # seconds for the complete MuseScore conversion batch
+  # musescore: /path/to/executable
 inputs:
   scales: sibelius/Hoeren_scales.musicxml
   intervals: sibelius/Hoeren_intervals.musicxml
@@ -161,7 +195,10 @@ Both follow the same musical constraints and generate fresh chords and rhythms.
 
 Web downloads remain available when switching windows. A successful new result
 replaces links for that section; a failed Generate ALL does not publish a partial
-set. Keep `index.html`, `generator.js`, `app.js`, and `sibelius/` together when hosting.
+set, including when PDF rendering fails. Regenerating one section removes the
+combined PDF links so they cannot refer to an older set. Keep `index.html`,
+`generator.js`, `app.js`, `pdf-renderer.js`, `vendor/`, and `sibelius/` together when
+hosting. The bundled PDF libraries are pinned; see `tests/README.md` for rebuilding.
 
 Random selection does not promise balanced coverage of every interval or equal
 difficulty between sets. Select narrower settings and review the visible solutions
