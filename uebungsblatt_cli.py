@@ -1,166 +1,183 @@
 #!/usr/bin/env python3
+"""Generate and validate a complete set before replacing published outputs."""
+from __future__ import annotations
+
 import argparse
+import copy
+import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
+import tempfile
 
 try:
-    import yaml  # pip install pyyaml
+    import yaml
 except ImportError:
-    print("PyYAML is required. Install with: pip install pyyaml", file=sys.stderr)
+    print("PyYAML is required. Install with: pip install -r requirements.txt", file=sys.stderr)
     sys.exit(1)
 
 HERE = Path(__file__).resolve().parent
+SECTIONS = {
+    "scales": ("generate_scales.py", "Hoeren_scales"),
+    "intervals": ("generate_intervals.py", "Hoeren_intervals"),
+    "chords": ("generate_chords.py", "Hoeren_chords"),
+    "rhythms": ("generate_rhythms.py", "Hoeren_rhythm"),
+}
+LIST_OPTIONS = {
+    "scales": {"accidental_tags", "accidentals", "placeholders", "anchors"},
+    "intervals": {"set", "accidental_tags"},
+    "chords": {"triads"},
+    "rhythms": set(),
+}
+VALUE_OPTIONS = {
+    "scales": {"alter_count", "alter_ratio", "hide_articulations", "target_voice",
+               "target_staff", "force_anchors_natural"},
+    "intervals": {"direction", "position_tag", "position", "on_unsatisfiable"},
+    "chords": {"inversion"},
+    "rhythms": {"note_prob"},
+}
 
-def run(cmd):
-    subprocess.run([str(c) for c in cmd], check=True)
 
 def load_cfg(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    return data
+    with path.open(encoding="utf-8") as source:
+        cfg = yaml.safe_load(source)
+    if not isinstance(cfg, dict):
+        raise ValueError("Configuration must be a YAML mapping")
+    return cfg
+
 
 def apply_profile(cfg: dict, profile_name: str | None) -> dict:
+    merged = copy.deepcopy(cfg)
     if not profile_name:
-        return cfg
-    profs = cfg.get("profiles") or {}
-    prof = profs.get(profile_name)
-    if not prof:
-        return cfg
-    merged = dict(cfg)
-    for k, v in prof.items():
-        if isinstance(v, dict) and isinstance(merged.get(k), dict):
-            nv = dict(merged[k])
-            nv.update(v)
-            merged[k] = nv
+        return merged
+    profiles = cfg.get("profiles", {})
+    if not isinstance(profiles, dict) or profile_name not in profiles:
+        raise ValueError(f"Unknown profile: {profile_name}")
+    profile = profiles[profile_name]
+    if not isinstance(profile, dict):
+        raise ValueError(f"Profile {profile_name} must be a mapping")
+    for key, value in profile.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key].update(value)
         else:
-            merged[k] = v
+            merged[key] = copy.deepcopy(value)
     return merged
 
-def main():
-    ap = argparse.ArgumentParser(description="Übungsblatt generator (PyYAML edition).")
-    ap.add_argument("--config", required=True, help="Path to YAML config")
-    ap.add_argument("--profile", default=None, help="Optional profile name to apply (also embedded into titles)")
-    args = ap.parse_args()
 
-    cfg_path = Path(args.config)
-    cfg = load_cfg(cfg_path)
-    cfg = apply_profile(cfg, args.profile)
+def section_arguments(section: str, values: dict) -> list[str]:
+    if not isinstance(values, dict):
+        raise ValueError(f"{section} settings must be a mapping")
+    unknown = set(values) - LIST_OPTIONS[section] - VALUE_OPTIONS[section]
+    if unknown:
+        raise ValueError(f"Unknown {section} settings: {', '.join(sorted(unknown))}")
+    args = []
+    for key, value in values.items():
+        if key == "accidentals" and "accidental_tags" in values:
+            continue
+        if key == "position" and "position_tag" in values:
+            raise ValueError("Use intervals.position_tag or intervals.position, not both")
+        option = "position_tag" if key == "position" else key
+        if key in LIST_OPTIONS[section]:
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ValueError(f"{section}.{key} must be a list of strings")
+            value = ",".join(value)
+        elif isinstance(value, bool):
+            value = str(value).lower()
+        elif value is None or isinstance(value, (dict, list)):
+            raise ValueError(f"Invalid value for {section}.{key}")
+        else:
+            value = str(value)
+        if option in {"direction", "position_tag", "inversion", "on_unsatisfiable"}:
+            value = value.lower()
+        args.extend(["--" + option.replace("_", "-"), value])
+    return args
 
-    outdir = Path(cfg.get("outdir", "OUT"))
-    outdir.mkdir(parents=True, exist_ok=True)
 
-    # CLEANUP: remove existing MusicXML files before generation
-    for pattern in ("*.musicxml", "*.music.xml"):
-        for _f in outdir.glob(pattern):
-            try:
-                _f.unlink()
-            except Exception:
-                pass
-
-    inputs = cfg.get("inputs", {}) or {}
+def generate(config_path: Path, profile_name: str | None = None) -> list[Path]:
+    config_path = config_path.resolve()
+    cfg = apply_profile(load_cfg(config_path), profile_name)
+    unknown = set(cfg) - {"outdir", "seed", "what", "inputs", "worksheet", "profiles", *SECTIONS}
+    if unknown:
+        raise ValueError(f"Unknown configuration settings: {', '.join(sorted(unknown))}")
+    if cfg.get("what", "all") != "all":
+        raise ValueError("what must be 'all'; select sections using inputs")
     seed = cfg.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError("seed must be an integer")
+    inputs = cfg.get("inputs", {})
+    worksheet = cfg.get("worksheet", {})
+    if not isinstance(inputs, dict) or not inputs or set(inputs) - SECTIONS.keys():
+        raise ValueError("inputs must map supported section names to template paths")
+    if not isinstance(worksheet, dict) or set(worksheet) - SECTIONS.keys():
+        raise ValueError("worksheet must map supported section names to hide or delete")
+    for section, action in worksheet.items():
+        if action not in {"hide", "delete"}:
+            raise ValueError(f"worksheet.{section} must be hide or delete")
+    jobs = []
+    for section, (script, stem) in SECTIONS.items():
+        options = section_arguments(section, cfg.get(section, {}))
+        path = inputs.get(section)
+        if path is None:
+            continue
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError(f"inputs.{section} must be a nonempty path")
+        source = (config_path.parent / path).resolve()
+        if not source.is_file():
+            raise ValueError(f"Template does not exist: {source}")
+        jobs.append((section, script, stem, source, options))
+    if not jobs:
+        raise ValueError("At least one input template is required")
+    out_setting = cfg.get("outdir", "OUT")
+    if not isinstance(out_setting, str) or not out_setting.strip():
+        raise ValueError("outdir must be a nonempty path")
+    outdir = (config_path.parent / out_setting).resolve()
+    destinations = {outdir / f"{stem}{suffix}.musicxml" for _, _, stem, _, _ in jobs
+                    for suffix in ("", "_arbeitsblatt")}
+    if any(source in destinations for _, _, _, source, _ in jobs):
+        raise ValueError("Output files must not overwrite input templates")
+    outdir.parent.mkdir(parents=True, exist_ok=True)
+    written = []
+    with tempfile.TemporaryDirectory(prefix=".gehoertest-", dir=outdir.parent) as temp:
+        stage = Path(temp)
+        for section, script, stem, source, options in jobs:
+            solution = stage / f"{stem}.musicxml"
+            command = [sys.executable, str(HERE / script), "--input", str(source),
+                       "--output", str(solution), *options]
+            if seed is not None:
+                command.extend(["--seed", str(seed)])
+            if profile_name:
+                command.extend(["--profile-name", profile_name])
+            subprocess.run(command, check=True)
+            student = stage / f"{stem}_arbeitsblatt.musicxml"
+            worksheet_command = [sys.executable, str(HERE / "make_arbeitsblatt.py"),
+                                 "--mode", section, "--action", worksheet.get(section, "hide"),
+                                 "--input", str(solution), "--output", str(student)]
+            if section == "scales":
+                prompt_options = {key: value for key, value in cfg.get("scales", {}).items()
+                                  if key in {"anchors", "target_voice", "target_staff"}}
+                worksheet_command.extend(section_arguments("scales", prompt_options))
+            subprocess.run(worksheet_command, check=True)
+            written.extend([solution.name, student.name])
+        # A failed generator never replaces previous output. Leave unrelated files alone.
+        outdir.mkdir(parents=True, exist_ok=True)
+        for name in written:
+            os.replace(stage / name, outdir / name)
+    return [outdir / name for name in written]
 
-    # ---------------- SCALES ----------------
-    scales_in = inputs.get("scales")
-    if scales_in:
-        scales_out = outdir / "Hoeren_scales.musicxml"
-        cmd = [sys.executable, HERE / "generate_scales.py",
-               "--input", scales_in, "--output", scales_out]
-        s_cfg = cfg.get("scales", {}) or {}
-        if "accidental_tags" in s_cfg:
-            cmd += ["--accidental-tags", ",".join(s_cfg["accidental_tags"])]
-        elif "accidentals" in s_cfg:
-            cmd += ["--accidentals", ",".join(s_cfg["accidentals"])]
-        if "placeholders" in s_cfg:
-            cmd += ["--placeholders", ",".join(s_cfg["placeholders"])]
-        if "alter_count" in s_cfg:
-            cmd += ["--alter-count", str(s_cfg["alter_count"])]
-        if "alter_ratio" in s_cfg:
-            cmd += ["--alter-ratio", str(s_cfg["alter_ratio"])]
-        if "hide_articulations" in s_cfg:
-            cmd += ["--hide-articulations", str(s_cfg["hide_articulations"]).lower()]
-        if "target_voice" in s_cfg:
-            cmd += ["--target-voice", str(s_cfg["target_voice"])]
-        if "target_staff" in s_cfg:
-            cmd += ["--target-staff", str(s_cfg["target_staff"])]
-        if seed is not None:
-            cmd += ["--seed", str(seed)]
-        if args.profile:
-            cmd += ["--profile-name", args.profile]
-        run(cmd)
 
-        # Arbeitsblatt for scales
-        run([sys.executable, HERE / "make_arbeitsblatt.py",
-             "--mode", "scales",
-             "--action", (cfg.get("worksheet", {}) or {}).get("scales", "hide"),
-             "--input", scales_out,
-             "--output", outdir / "Hoeren_scales_arbeitsblatt.musicxml"])
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--profile")
+    args = parser.parse_args()
+    try:
+        outputs = generate(args.config, args.profile)
+    except (ValueError, yaml.YAMLError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Generation failed: {error}\nPrevious output files were preserved.\n")
+    except OSError as error:
+        parser.exit(1, f"File operation failed: {error}\n")
+    print(f"Done. {len(outputs)} files saved to {outputs[0].parent}")
 
-    # ---------------- INTERVALS ----------------
-    intervals_in = inputs.get("intervals")
-    if intervals_in:
-        intervals_out = outdir / "Hoeren_intervals.musicxml"
-        cmd = [sys.executable, HERE / "generate_intervals.py",
-               "--input", intervals_in, "--output", intervals_out]
-        i_cfg = cfg.get("intervals", {}) or {}
-        if "set" in i_cfg:
-            cmd += ["--set", ",".join(i_cfg["set"])]
-        if "direction" in i_cfg:
-            cmd += ["--direction", i_cfg["direction"]]
-        if "accidental_tags" in i_cfg:
-            cmd += ["--accidental-tags", ",".join(i_cfg["accidental_tags"])]  # second-note filter
-        pos_tag = i_cfg.get("position_tag") or i_cfg.get("position")
-        if pos_tag:
-            cmd += ["--position-tag", str(pos_tag).strip().lower()]
-        if seed is not None:
-            cmd += ["--seed", str(seed)]
-        if args.profile:
-            cmd += ["--profile-name", args.profile]  # put profile label into <work-title> and <credit-words>
-        run(cmd)
-
-        # Arbeitsblatt for intervals
-        run([sys.executable, HERE / "make_arbeitsblatt.py",
-             "--mode", "intervals",
-             "--action", (cfg.get("worksheet", {}) or {}).get("intervals", "hide"),
-             "--input", intervals_out,
-             "--output", outdir / "Hoeren_intervals_arbeitsblatt.musicxml"])
-
-    # ---------------- CHORDS ----------------
-    chords_in = inputs.get("chords")
-    if chords_in:
-        chords_out = outdir / "Hoeren_chords.musicxml"
-        cmd = [sys.executable, HERE / "generate_chords.py",
-               "--input", chords_in, "--output", chords_out]
-        c_cfg = cfg.get("chords", {}) or {}
-        if seed is not None:
-            cmd += ["--seed", str(seed)]
-        run(cmd)
-
-        run([sys.executable, HERE / "make_arbeitsblatt.py",
-             "--mode", "chords",
-             "--action", (cfg.get("worksheet", {}) or {}).get("chords", "hide"),
-             "--input", chords_out,
-             "--output", outdir / "Hoeren_chords_arbeitsblatt.musicxml"])
-
-    # ---------------- RHYTHMS ----------------
-    rhythms_in = inputs.get("rhythms")
-    if rhythms_in:
-        rhythms_out = outdir / "Hoeren_rhythm.musicxml"
-        cmd = [sys.executable, HERE / "generate_rhythms.py",
-               "--input", rhythms_in, "--output", rhythms_out]
-        r_cfg = cfg.get("rhythms", {}) or {}
-        if seed is not None:
-            cmd += ["--seed", str(seed)]
-        run(cmd)
-
-        run([sys.executable, HERE / "make_arbeitsblatt.py",
-             "--mode", "rhythms",
-             "--action", (cfg.get("worksheet", {}) or {}).get("rhythms", "hide"),
-             "--input", rhythms_out,
-             "--output", outdir / "Hoeren_rhythm_arbeitsblatt.musicxml"])
-
-    print(f"Done. Files saved to {outdir}")
 
 if __name__ == "__main__":
     main()

@@ -1,218 +1,213 @@
-
 #!/usr/bin/env python3
+"""Generate a visible scale answer score with a controlled accidental quota."""
 import argparse
+import math
 import random
+import re
 import xml.etree.ElementTree as ET
 
-TAG2ALTER = {"natural": 0, "sharp": 1, "flat": -1}
-STEP_TO_INDEX = {'C':0,'D':1,'E':2,'F':3,'G':4,'A':5,'B':6}
-NAT_SEMITONES = [0,2,4,5,7,9,11]
+from musicxml_utils import normalize_note_order, parse_score, scale_anchor_notes, set_note_pitch, write_tree
+from generate_intervals import append_profile_to_credit_words
 
-def parse_csv_list(s):
-    if not s: return []
-    return [t.strip() for t in s.split(",") if t.strip()]
+TAG2ALTER = {'natural': 0, 'sharp': 1, 'flat': -1}
+STEP_TO_INDEX = {step: i for i, step in enumerate('CDEFGAB')}
+NAT_SEMITONES = [0, 2, 4, 5, 7, 9, 11]
+
+
+def parse_csv_list(value):
+    return [item.strip() for item in value.split(',') if item.strip()] if value else []
+
 
 def is_pitched_note(note):
-    return note.find("pitch") is not None
+    return note.find('pitch') is not None
+
 
 def is_visible(note):
-    return (note.get("print-object") or "").strip().lower() != "no"
+    return note.get('print-object', '').strip().lower() != 'no'
+
 
 def set_visible(note, yes=True):
     if yes:
-        if note.get("print-object") is not None:
-            del note.attrib["print-object"]
+        note.attrib.pop('print-object', None)
     else:
-        note.set("print-object","no")
+        note.set('print-object', 'no')
+
 
 def get_step_oct_alter(note):
-    p = note.find("pitch")
-    if p is None: return None
-    step = (p.findtext("step") or "").upper()
-    octave_txt = p.findtext("octave")
-    if not step or octave_txt is None: return None
-    octv = int(octave_txt)
-    alt_el = p.find("alter")
-    alt = int(float(alt_el.text)) if alt_el is not None and (alt_el.text or "").strip() != "" else 0
-    return step, octv, alt
+    pitch = note.find('pitch')
+    if pitch is None:
+        return None
+    step = (pitch.findtext('step') or '').upper()
+    try:
+        octave = int(pitch.findtext('octave', ''))
+        alter = float(pitch.findtext('alter', '0'))
+    except ValueError as exc:
+        raise ValueError('Scale pitches need a valid step, octave and integral alteration.') from exc
+    if step not in STEP_TO_INDEX or not 0 <= octave <= 9 or not alter.is_integer():
+        raise ValueError('Scale templates require pitches C–B, octave 0–9, and integral alterations.')
+    return step, octave, int(alter)
+
 
 def midi_of(step, octave, alter):
-    step_idx = STEP_TO_INDEX[step]
-    base = NAT_SEMITONES[step_idx] + 12 * (octave + 1)  # C4 = 60
-    return base + alter
+    return NAT_SEMITONES[STEP_TO_INDEX[step]] + 12 * (octave + 1) + alter
 
-def midi_of_note(n):
-    so = get_step_oct_alter(n)
-    if not so: return -999
-    step, octv, alt = so
-    return midi_of(step, octv, alt)
 
-def set_alter(note, alter_val):
-    p = note.find("pitch")
-    if p is None: return
-    alt = p.find("alter")
-    if alt is None:
-        alt = ET.SubElement(p, "alter")
-    alt.text = str(int(alter_val))
+def midi_of_note(note):
+    pitch = get_step_oct_alter(note)
+    return midi_of(*pitch) if pitch else -999
+
+
+def set_alter(note, value):
+    pitch = get_step_oct_alter(note)
+    if pitch:
+        set_note_pitch(note, pitch[0], value, pitch[1])
+
 
 def clear_explicit_accidental(note):
-    for acc in list(note.findall("accidental")):
-        note.remove(acc)
+    for accidental in list(note.findall('accidental')):
+        note.remove(accidental)
 
-def append_profile_to_credit_words(root, profile_name: str):
-    if not profile_name: return 0
-    prof = profile_name.strip()
-    if not prof: return 0
-    for cr in root.findall("credit"):
-        cw = cr.find("credit-words")
-        if cw is not None:
-            base = (cw.text or "").strip() or "Title"
-            if "(Profile:" not in base:
-                cw.text = f"{base} (Profile: {prof})"
-            return 1
-    credit = ET.Element("credit"); credit.set("page","1")
-    cw = ET.SubElement(credit, "credit-words")
-    cw.text = f"Title (Profile: {prof})"
-    root.insert(0, credit)
-    return 1
+
+def bool_option(value):
+    value = str(value).strip().lower()
+    if value not in ('true', 'false', '1', '0', 'yes', 'no', 'y', 'n'):
+        raise ValueError('Boolean options must be true or false.')
+    return value in ('true', '1', 'yes', 'y')
+
+
+def hide_scale_articulations(root):
+    """Hide articulation notation with the MusicXML-supported container flag."""
+    for note in root.findall('.//note'):
+        for notations in list(note.findall('notations')):
+            articulations = notations.findall('articulations')
+            if not articulations:
+                continue
+            for articulations_group in articulations:
+                for element in articulations_group.iter():
+                    element.attrib.pop('print-object', None)
+            if all(element.tag in ('articulations', 'footnote', 'level') for element in notations):
+                notations.set('print-object', 'no')
+            else:
+                hidden = ET.SubElement(note, 'notations', {'print-object': 'no'})
+                for articulations_group in articulations:
+                    notations.remove(articulations_group)
+                    hidden.append(articulations_group)
+        normalize_note_order(note)
+
+
+def generate_scales(root, *, accidental_tags=None, placeholders=None, alter_count=None,
+                    alter_ratio=None, anchors=('first', 'last', 'apex'),
+                    force_anchors_natural=True, hide_articulations=True,
+                    target_voice=None, target_staff=None, seed=None, profile_name=''):
+    tags = list(dict.fromkeys(TAG2ALTER if accidental_tags is None else accidental_tags))
+    placeholders = set(placeholders or ())
+    kinds = tuple(dict.fromkeys(anchors))
+    if not tags or any(tag not in TAG2ALTER for tag in tags):
+        raise ValueError('Accidental tags must contain natural, sharp and/or flat.')
+    if any(not re.fullmatch(r'[A-G][0-9]', pitch) for pitch in placeholders):
+        raise ValueError('Placeholders must be note names such as E4 or F5.')
+    if not kinds or any(kind not in ('first', 'last', 'apex') for kind in kinds):
+        raise ValueError('Anchors must contain first, last and/or apex.')
+    if alter_count is not None and (isinstance(alter_count, bool) or not isinstance(alter_count, int) or alter_count < 0):
+        raise ValueError('alter-count must be a nonnegative integer.')
+    if alter_ratio is not None and (not math.isfinite(alter_ratio) or not 0 <= alter_ratio <= 1):
+        raise ValueError('alter-ratio must be between 0 and 1.')
+    if target_voice is not None and not str(target_voice).strip():
+        raise ValueError('target-voice cannot be empty.')
+    if target_staff is not None and (not str(target_staff).isdigit() or int(target_staff) < 1):
+        raise ValueError('target-staff must be a positive staff number.')
+
+    all_notes = root.findall('.//note[pitch]')
+    for note in all_notes:
+        get_step_oct_alter(note)
+
+    def matches(note):
+        return ((target_voice is None or note.findtext('voice', '1') == str(target_voice))
+                and (target_staff is None or note.findtext('staff', '1') == str(target_staff)))
+
+    targeted = [note for note in all_notes if matches(note)]
+    if not targeted:
+        raise ValueError('Scale template contains no pitched notes matching the selected voice/staff.')
+    anchor_notes = []
+    for measure in root.findall('part/measure'):
+        notes = [note for note in measure.findall('note') if is_pitched_note(note) and matches(note)]
+        anchor_notes.extend(scale_anchor_notes(measure, kinds=kinds, notes=notes))
+    anchor_ids = {id(note) for note in anchor_notes}
+    pool = []
+    for note in targeted:
+        step, octave, _ = get_step_oct_alter(note)
+        if id(note) not in anchor_ids and (not placeholders or f'{step}{octave}' in placeholders):
+            pool.append(note)
+    if not pool:
+        raise ValueError('No eligible scale notes remain after anchors and placeholder/voice/staff filters. Remove the placeholder restriction or use a template with non-anchor notes.')
+
+    nonzero_alters = [TAG2ALTER[tag] for tag in tags if TAG2ALTER[tag] != 0]
+    if alter_count is not None:
+        count = alter_count
+    elif alter_ratio is not None:
+        count = math.floor(alter_ratio * len(pool) + 0.5)
+    else:
+        count = len(pool) if nonzero_alters else 0
+    if count > len(pool):
+        raise ValueError(f'alter-count {count} exceeds the {len(pool)} eligible scale notes.')
+    if count and not nonzero_alters:
+        raise ValueError('A positive alteration quota requires sharp and/or flat; natural-only requires a zero quota.')
+
+    rng = random.Random(seed)
+    selected = set(rng.sample(pool, count))
+    # The answer score is visible. Worksheet generation hides non-anchors later.
+    for note in all_notes:
+        set_visible(note)
+    if force_anchors_natural:
+        for note in anchor_notes:
+            set_alter(note, 0)
+    for note in pool:
+        set_alter(note, rng.choice(nonzero_alters) if note in selected else 0)
+    if hide_articulations:
+        hide_scale_articulations(root)
+    if profile_name:
+        append_profile_to_credit_words(root, profile_name)
+    actual = sum(get_step_oct_alter(note)[2] != 0 for note in pool)
+    if actual != count:
+        raise ValueError('Generated scale failed the requested accidental quota.')
+    return {'anchors': len(anchor_notes), 'eligible': len(pool), 'altered': actual}
+
 
 def main():
-    ap = argparse.ArgumentParser(
-        description="Scales per-bar anchors: keep first/apex/last visible per measure; alter only hidden notes. Non-selected hidden notes are forced natural."
-    )
-    ap.add_argument("--input", required=True)
-    ap.add_argument("--output", required=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--accidental-tags', default=None,
+                        help='natural, sharp and/or flat. Quotas count nonzero accidentals.')
+    parser.add_argument('--accidentals', default=None, help='Legacy alias for --accidental-tags.')
+    parser.add_argument('--alter-count', type=int, help='Exact number of eligible notes with a nonzero accidental.')
+    parser.add_argument('--alter-ratio', type=float, help='Fraction of eligible notes with a nonzero accidental; count takes precedence.')
+    parser.add_argument('--placeholders', default='', help='Optional non-anchor note names; empty selects all non-anchors.')
+    parser.add_argument('--anchors', default='first,last,apex')
+    parser.add_argument('--force-anchors-natural', default='true')
+    parser.add_argument('--hide-articulations', default='true')
+    parser.add_argument('--target-voice')
+    parser.add_argument('--target-staff')
+    parser.add_argument('--profile-name', default='')
+    parser.add_argument('--seed', type=int)
+    args = parser.parse_args()
+    try:
+        if args.accidental_tags is not None and args.accidentals is not None:
+            raise ValueError('Use either --accidental-tags or --accidentals, not both.')
+        tag_text = args.accidental_tags if args.accidental_tags is not None else args.accidentals
+        tree = parse_score(args.input)
+        result = generate_scales(tree.getroot(), accidental_tags=parse_csv_list(tag_text) if tag_text is not None else None,
+                                 placeholders=parse_csv_list(args.placeholders), alter_count=args.alter_count,
+                                 alter_ratio=args.alter_ratio, anchors=parse_csv_list(args.anchors),
+                                 force_anchors_natural=bool_option(args.force_anchors_natural),
+                                 hide_articulations=bool_option(args.hide_articulations),
+                                 target_voice=args.target_voice, target_staff=args.target_staff,
+                                 seed=args.seed, profile_name=args.profile_name)
+        write_tree(tree, args.output)
+    except (ValueError, ET.ParseError, OSError) as exc:
+        parser.error(str(exc))
+    print(f'Scales: protected {result["anchors"]} anchors; altered {result["altered"]} / {result["eligible"]} eligible notes. Visible answer score written to {args.output}')
 
-    # Accidentals for altered hidden notes
-    ap.add_argument("--accidental-tags", default="", help="Comma list among natural,sharp,flat (default: all three)")
-    ap.add_argument("--accidentals", default="", help="(legacy) same as --accidental-tags")
 
-    # Quota across all hidden, non-anchor notes in the whole score
-    ap.add_argument("--alter-count", type=int, default=None, help="Exact number of eligible hidden notes to alter")
-    ap.add_argument("--alter-ratio", type=float, default=None, help="0..1 ratio of eligible hidden notes to alter (ignored if --alter-count set)")
-
-    # Optional: restrict eligible hidden notes by step+oct name (E4,F4,...) after anchors/visibility applied
-    ap.add_argument("--placeholders", default="", help="Comma list of names among HIDDEN notes; empty=all hidden non-anchors")
-
-    # Visibility/anchors
-    ap.add_argument("--anchors", default="first,last,apex", help="Anchor kinds to keep visible per bar (comma list)")
-    ap.add_argument("--force-anchors-natural", type=str, default="true", help="true|false: set anchors alter=0 and clear courtesy accidentals")
-
-    # Cosmetics
-    ap.add_argument("--hide-articulations", type=str, default="true", help="true|false: set print-object='no' on all articulations")
-    ap.add_argument("--profile-name", default="", help="Profile label to append in <credit-words>")
-
-    ap.add_argument("--seed", type=int, default=None)
-    args = ap.parse_args()
-
-    if args.seed is not None:
-        random.seed(args.seed)
-
-    tags = parse_csv_list(args.accidental_tags) or parse_csv_list(args.accidentals)
-    allowed_alters = []
-    for key in ("natural","sharp","flat"):
-        if not tags or key in tags:
-            allowed_alters.append(TAG2ALTER[key])
-    if not allowed_alters:
-        allowed_alters = [0, 1, -1]
-
-    placeholders = set(parse_csv_list(args.placeholders))
-    anchor_kinds = set(t.strip().lower() for t in parse_csv_list(args.anchors)) or {"first","last","apex"}
-
-    tree = ET.parse(args.input)
-    root = tree.getroot()
-
-    # Hide articulations if requested
-    if str(args.hide_articulations).strip().lower() in ("1","true","yes","y"):
-        hidden = 0
-        for art in root.findall(".//notations/articulations/*"):
-            if art.get("print-object") != "no":
-                art.set("print-object", "no")
-                hidden += 1
-        if hidden:
-            print(f"Articulations hidden: {hidden}")
-
-    if args.profile_name:
-        append_profile_to_credit_words(root, args.profile_name)
-
-    # Pass 1: set all pitched notes to hidden by default
-    all_pitched = root.findall(".//note[pitch]")
-    for n in all_pitched:
-        set_visible(n, yes=False)
-
-    # Pass 2: per-measure anchors
-    anchors = []
-    for part in root.findall("part"):
-        for meas in part.findall("measure"):
-            notes = [n for n in list(meas) if n.tag == "note" and is_pitched_note(n)]
-            if not notes:
-                continue
-            first = notes[0]
-            last  = notes[-1]
-            apex  = max(notes, key=lambda nn: midi_of_note(nn))
-            selected = []
-            if "first" in anchor_kinds: selected.append(first)
-            if "last"  in anchor_kinds: selected.append(last)
-            if "apex"  in anchor_kinds: selected.append(apex)
-            # de-dup
-            seen = set(); sel_unique = []
-            for n in selected:
-                i = id(n)
-                if i not in seen:
-                    sel_unique.append(n); seen.add(i)
-            for n in sel_unique:
-                set_visible(n, yes=True)
-            anchors.extend(sel_unique)
-
-    # Optionally force anchors to natural
-    if str(args.force_anchors_natural).strip().lower() in ("1","true","yes","y"):
-        for n in anchors:
-            set_alter(n, 0)
-            clear_explicit_accidental(n)
-
-    # Pool = all currently HIDDEN pitched notes (non-anchors), optionally filtered by placeholders
-    def name_of(note):
-        so = get_step_oct_alter(note)
-        if not so: return None
-        step, octv, _ = so
-        return f"{step}{octv}"
-
-    pool = []
-    for n in all_pitched:
-        if is_visible(n):
-            continue
-        nm = name_of(n)
-        if placeholders and (nm not in placeholders):
-            continue
-        pool.append(n)
-
-    total_eligible = len(pool)
-
-    # Decide how many to alter
-    if args.alter_count is not None:
-        k = max(0, min(args.alter_count, total_eligible))
-    elif args.alter_ratio is not None:
-        ratio = max(0.0, min(1.0, float(args.alter_ratio)))
-        k = int(round(ratio * total_eligible))
-    else:
-        k = total_eligible
-
-    to_alter = set(random.sample(pool, k)) if k > 0 else set()
-
-    changed = 0
-    for n in pool:
-        if n in to_alter:
-            alter = random.choice(allowed_alters)
-            set_alter(n, alter)
-            clear_explicit_accidental(n)
-            changed += 1
-        else:
-            # FORCE non-selected hidden notes to NATURAL to prevent leftover flats/sharps from the template
-            set_alter(n, 0)
-            clear_explicit_accidental(n)
-
-    tree.write(args.output, encoding='utf-8', xml_declaration=True)
-    print(f"Per-bar anchors kept visible: {len(anchors)}; changed {changed} / {total_eligible} hidden notes. Wrote {args.output}")
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

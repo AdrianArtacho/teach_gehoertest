@@ -77,39 +77,214 @@ def first_n_notes_in_measure(measure:ET.Element, n:int=2):
             break
     return out
 
-def note_pitch(note:ET.Element):
+def note_pitch(note: ET.Element):
     p = note.find("pitch")
     if p is None:
         return None
     step = p.findtext("step")
-    alt_t = p.findtext("alter")
-    alter = int(alt_t) if alt_t is not None and alt_t.strip()!="" else 0
-    octave = int(p.findtext("octave"))
-    return step, alter, octave
+    try:
+        alter = float(p.findtext("alter", "0"))
+        octave = int(p.findtext("octave", ""))
+    except (TypeError, ValueError):
+        raise ValueError("Invalid pitch in MusicXML note") from None
+    if step not in SEMITONES or not alter.is_integer() or abs(alter) > 2 or not 0 <= octave <= 9:
+        raise ValueError("Unsupported pitch: require C–B, octave 0–9, and at most a double accidental")
+    return step, int(alter), octave
 
-def set_note_pitch(note:ET.Element, step:str, alter:int, octave:int):
-    p = note.find("pitch")
-    if p is None:
-        p = ET.SubElement(note, "pitch")
-        r = note.find("rest")
-        if r is not None:
-            note.remove(r)
-    step_el = p.find("step")
-    if step_el is None:
-        step_el = ET.SubElement(p,"step")
-    step_el.text = step
-    alter_el = p.find("alter")
-    if alter in (0,None):
-        if alter_el is not None:
-            p.remove(alter_el)
-    else:
-        if alter_el is None:
-            alter_el = ET.SubElement(p,"alter")
-        alter_el.text = str(int(alter))
-    octave_el = p.find("octave")
-    if octave_el is None:
-        octave_el = ET.SubElement(p,"octave")
-    octave_el.text = str(int(octave))
+# MusicXML note children have a prescribed order, even when importers are permissive.
+NOTE_CHILD_ORDER = {tag: i for i, tag in enumerate((
+    "grace", "cue", "chord", "pitch", "unpitched", "rest", "duration", "tie",
+    "instrument", "footnote", "level", "voice", "type", "dot", "accidental",
+    "time-modification", "stem", "notehead", "notehead-text", "staff", "beam",
+    "notations", "lyric", "play", "listen",
+))}
+
+
+def normalize_note_order(note):
+    note[:] = sorted(list(note), key=lambda el: NOTE_CHILD_ORDER.get(el.tag, 100))
+    pitch = note.find("pitch")
+    if pitch is not None:
+        order = {"step": 0, "alter": 1, "octave": 2}
+        pitch[:] = sorted(list(pitch), key=lambda el: order.get(el.tag, 100))
+
+
+def set_note_pitch(note: ET.Element, step: str, alter: int, octave: int):
+    """Set a spelled pitch, removing stale rests and accidental glyphs."""
+    alter = 0 if alter is None else alter
+    if step not in SEMITONES or int(alter) != alter or abs(alter) > 2 or int(octave) != octave or not 0 <= octave <= 9:
+        raise ValueError("Invalid spelled pitch: require C–B, octave 0–9, and at most a double accidental")
+    for tag in ("pitch", "unpitched", "rest", "accidental"):
+        for el in list(note.findall(tag)):
+            note.remove(el)
+    pitch = ET.SubElement(note, "pitch")
+    ET.SubElement(pitch, "step").text = step
+    if alter:
+        ET.SubElement(pitch, "alter").text = str(int(alter))
+    ET.SubElement(pitch, "octave").text = str(int(octave))
+    note.attrib.pop("default-y", None)
+    normalize_note_order(note)
+
+
+def set_note_rest(note):
+    """Change a note to a rest without changing duration, dots, or tuplets."""
+    for tag in ("pitch", "unpitched", "rest", "accidental", "stem", "notehead", "notehead-text"):
+        for el in list(note.findall(tag)):
+            note.remove(el)
+    ET.SubElement(note, "rest")
+    note.attrib.pop("default-y", None)
+    normalize_note_order(note)
+
+
+def parse_score(path):
+    try:
+        tree = ET.parse(path)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid MusicXML: {exc}") from exc
+    root = tree.getroot()
+    if root.tag != "score-partwise" or not root.findall("part"):
+        raise ValueError("Expected an uncompressed, non-namespaced score-partwise MusicXML score")
+    if root.find("part-list") is None:
+        raise ValueError("MusicXML must include a part-list")
+    if any(not part.findall("measure") for part in root.findall("part")):
+        raise ValueError("Every score part must contain measures")
+    for note in root.findall(".//note"):
+        contents = [tag for tag in ("pitch", "unpitched", "rest") if note.find(tag) is not None]
+        if len(contents) != 1:
+            raise ValueError("Every note must contain exactly one pitch, unpitched, or rest element")
+        if note.find("pitch") is not None:
+            try:
+                step = note.findtext("pitch/step")
+                octave = int(note.findtext("pitch/octave", ""))
+                alter = float(note.findtext("pitch/alter", "0"))
+                if step not in SEMITONES or not 0 <= octave <= 9 or not alter.is_integer() or abs(alter) > 2:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise ValueError("Unsupported pitch: require C–B, octave 0–9, and at most a double accidental") from None
+        if note.find("grace") is None:
+            try:
+                if int(note.findtext("duration", "")) <= 0:
+                    raise ValueError()
+            except ValueError:
+                raise ValueError("Every non-grace note must have a positive integer duration") from None
+    return tree
+
+
+def note_events(measure):
+    """Read MusicXML cursor movement; chord tones inherit their leader's onset."""
+    events = []
+    cursor = 0
+    previous = None
+    for el in measure:
+        if el.tag in ("backup", "forward"):
+            duration = int(el.findtext("duration", "0"))
+            cursor += (-duration if el.tag == "backup" else duration)
+            if cursor < 0:
+                raise ValueError(f"Measure {measure.get('number', '?')} moves before its start")
+            previous = None
+        elif el.tag == "note":
+            duration = int(el.findtext("duration", "0"))
+            is_chord = el.find("chord") is not None
+            if is_chord and previous is None:
+                raise ValueError("Chord tone has no preceding note")
+            event = {
+                "note": el,
+                "onset": previous["onset"] if is_chord else cursor,
+                "duration": duration,
+                "voice": el.findtext("voice", previous["voice"] if is_chord else "1"),
+                "staff": el.findtext("staff", previous["staff"] if is_chord else "1"),
+            }
+            events.append(event)
+            if not is_chord:
+                cursor += duration
+                previous = event
+    return events
+
+
+def scale_anchor_notes(measure, kinds=("first", "last", "apex"), notes=None):
+    """Choose stable anchors by staff position, independent of accidentals."""
+    if notes is None:
+        notes = [n for n in measure.findall("note") if n.find("pitch") is not None]
+    if not notes:
+        return []
+    def position(note):
+        step, _, octave = note_pitch(note)
+        return 7 * octave + "CDEFGAB".index(step)
+    choices = {"first": notes[0], "last": notes[-1], "apex": max(notes, key=position)}
+    result = []
+    for kind in kinds:
+        if kind not in choices:
+            raise ValueError(f"Unknown anchor kind: {kind}")
+        if choices[kind] not in result:
+            result.append(choices[kind])
+    return result
+
+
+def repair_ties(root):
+    """Retain only contiguous pitched start/stop pairs, across measure boundaries."""
+    from fractions import Fraction
+    valid_pairs = []
+    all_notes = root.findall(".//note")
+    for part in root.findall("part"):
+        absolute = Fraction(0)
+        divisions = 1
+        events = []
+        for measure in part.findall("measure"):
+            divisions = int(measure.findtext("attributes/divisions", str(divisions)))
+            end = Fraction(0)
+            for event in note_events(measure):
+                duration = Fraction(event["duration"], divisions)
+                onset = Fraction(event["onset"], divisions)
+                events.append((absolute + onset, absolute + onset + duration, event))
+                end = max(end, onset + duration)
+            absolute += end
+        pending = {}
+        for onset, end, event in sorted(events, key=lambda x: x[0]):
+            note = event["note"]
+            pitch = note_pitch(note)
+            if pitch is None:
+                continue
+            key = (event["voice"], event["staff"], pitch)
+            types = {tie.get("type") for tie in note.findall("tie") + note.findall("notations/tied")}
+            if "stop" in types and key in pending:
+                prior_note, prior_end = pending.pop(key)
+                if prior_end == onset:
+                    valid_pairs.append((prior_note, note))
+            if "start" in types:
+                pending[key] = (note, end)
+    for note in all_notes:
+        for tie in list(note.findall("tie")):
+            note.remove(tie)
+        for notations in note.findall("notations"):
+            for tied in list(notations.findall("tied")):
+                notations.remove(tied)
+            if not len(notations):
+                note.remove(notations)
+    for start, stop in valid_pairs:
+        for note, kind in ((start, "start"), (stop, "stop")):
+            ET.SubElement(note, "tie", {"type": kind})
+            notations = note.find("notations")
+            if notations is None:
+                notations = ET.SubElement(note, "notations")
+            ET.SubElement(notations, "tied", {"type": kind})
+            normalize_note_order(note)
+    return len(valid_pairs)
+
+def append_profile_credit(root, profile_name):
+    if not profile_name or not profile_name.strip():
+        return
+    suffix = f" (Profile: {profile_name.strip()})"
+    credit_words = root.find("credit/credit-words")
+    if credit_words is None:
+        credit = ET.Element("credit", {"page": "1"})
+        credit_words = ET.SubElement(credit, "credit-words")
+        credit_words.text = "Hören und Notieren"
+        index = next((i for i, el in enumerate(root) if el.tag == "part-list"), len(root))
+        root.insert(index, credit)
+    credit_words.text = (credit_words.text or "Hören und Notieren").split(" (Profile:")[0] + suffix
+    title = root.find("work/work-title")
+    if title is not None:
+        title.text = (title.text or "Hören und Notieren").split(" (Profile:")[0] + suffix
+
 
 def _deepcopy(el:ET.Element)->ET.Element:
     x = ET.Element(el.tag, el.attrib)
@@ -118,13 +293,13 @@ def _deepcopy(el:ET.Element)->ET.Element:
         x.append(_deepcopy(c))
     return x
 
-def clone_note_as_chord_tone(root_note:ET.Element)->ET.Element:
-    new_note = ET.Element("note")
+def clone_note_as_chord_tone(root_note: ET.Element) -> ET.Element:
+    new_note = ET.Element("note", dict(root_note.attrib))
     ET.SubElement(new_note, "chord")
-    for tag in ("duration","voice","type","stem","staff","time-modification","dot","notations"):
-        el = root_note.find(tag)
-        if el is not None:
+    for tag in ("duration", "instrument", "voice", "type", "dot", "time-modification", "stem", "staff"):
+        for el in root_note.findall(tag):
             new_note.append(_deepcopy(el))
+    normalize_note_order(new_note)
     return new_note
 
 def _collect_attributes_before_index(part:ET.Element, idx:int)->Optional[ET.Element]:
@@ -161,4 +336,6 @@ def extract_section_as_new_score(root:ET.Element, start:int, end:Optional[int])-
     return ET.ElementTree(new_root)
 
 def write_tree(tree:ET.ElementTree, path:str):
+    for note in tree.getroot().findall(".//note"):
+        normalize_note_order(note)
     tree.write(path, encoding="utf-8", xml_declaration=True)

@@ -1,0 +1,10 @@
+{
+  "name": "teach-gehoertest",
+  "private": true,
+  "scripts": {
+    "test:web": "node tests/web_generator.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.57.0"
+  }
+}

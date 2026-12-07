@@ -1,247 +1,257 @@
-
 #!/usr/bin/env python3
+"""Generate and validate notated interval exercises from whole/quarter pairs."""
 import argparse
 import random
 import xml.etree.ElementTree as ET
 
-STEP_TO_INDEX = {'C':0,'D':1,'E':2,'F':3,'G':4,'A':5,'B':6}
-INDEX_TO_STEP = {v:k for k,v in STEP_TO_INDEX.items()}
-NAT_SEMITONES = [0,2,4,5,7,9,11]
+from musicxml_utils import parse_score, set_note_pitch, write_tree
 
+STEP_TO_INDEX = {step: i for i, step in enumerate('CDEFGAB')}
+INDEX_TO_STEP = {i: step for step, i in STEP_TO_INDEX.items()}
+NAT_SEMITONES = [0, 2, 4, 5, 7, 9, 11]
 INTERVAL_TABLE = {
-    'm2': (1,1),  'M2': (1,2),
-    'm3': (2,3),  'M3': (2,4),
-    'P4': (3,5),  'TT': (4,6),
-    'P5': (4,7),
-    'm6': (5,8),  'M6': (5,9),
-    'm7': (6,10), 'M7': (6,11),
-    'P8': (7,12),
+    'm2': (1, 1), 'M2': (1, 2), 'm3': (2, 3), 'M3': (2, 4),
+    'P4': (3, 5), 'TT': (4, 6), 'P5': (4, 7), 'm6': (5, 8),
+    'M6': (5, 9), 'm7': (6, 10), 'M7': (6, 11), 'P8': (7, 12),
 }
+TAG_TO_ALTER = {'natural': 0, 'sharp': 1, 'flat': -1}
 
-def parse_csv_list(s):
-    if not s: return []
-    return [t.strip() for t in s.split(',') if t.strip()]
+
+def parse_csv_list(value):
+    return [item.strip() for item in value.split(',') if item.strip()] if value else []
+
 
 def note_is_pitched(note):
     return note.find('pitch') is not None
 
+
 def get_pitch(note):
-    p = note.find('pitch')
-    if p is None: return None
-    step = (p.findtext('step') or '').upper()
-    octave = p.findtext('octave')
-    if not step or octave is None: return None
-    octave = int(octave)
-    alt_el = p.find('alter')
-    alter = int(float(alt_el.text)) if alt_el is not None and (alt_el.text or '').strip() != '' else 0
-    return step, octave, alter
+    pitch = note.find('pitch')
+    if pitch is None:
+        return None
+    step = (pitch.findtext('step') or '').upper()
+    try:
+        octave = int(pitch.findtext('octave', ''))
+        alter = float(pitch.findtext('alter', '0'))
+    except ValueError as exc:
+        raise ValueError('Every pitched note needs a valid step, octave and integral alteration.') from exc
+    if step not in STEP_TO_INDEX or not alter.is_integer() or not 0 <= octave <= 9:
+        raise ValueError('Interval templates require pitches C–B, octave 0–9, and integral alterations.')
+    return step, octave, int(alter)
+
 
 def set_pitch(note, step, octave, alter):
-    p = note.find('pitch')
-    if p is None: p = ET.SubElement(note, 'pitch')
-    st = p.find('step');   st = st if st is not None else ET.SubElement(p, 'step');   st.text = step
-    oc = p.find('octave'); oc = oc if oc is not None else ET.SubElement(p, 'octave'); oc.text = str(int(octave))
-    al = p.find('alter');  al = al if al is not None else ET.SubElement(p, 'alter');  al.text = str(int(alter))
+    set_note_pitch(note, step, alter, octave)
+
 
 def clear_explicit_accidental(note):
-    for acc in list(note.findall('accidental')):
-        note.remove(acc)
+    for accidental in list(note.findall('accidental')):
+        note.remove(accidental)
+
 
 def midi_of(step, octave, alter):
-    step_idx = STEP_TO_INDEX[step]
-    base = NAT_SEMITONES[step_idx] + 12 * (octave + 1)
-    return base + alter
+    return NAT_SEMITONES[STEP_TO_INDEX[step]] + 12 * (octave + 1) + alter
+
 
 def diatonic_advance(step, octave, diatonic_steps, direction):
-    sidx = STEP_TO_INDEX[step]
-    if direction == 'down':
-        diatonic_steps = -diatonic_steps
-    new_idx = sidx + diatonic_steps
-    wraps, mod = divmod(new_idx, 7)
-    if new_idx < 0 and mod != 0:
-        wraps -= 1
-    new_step_idx = new_idx % 7
-    new_step = INDEX_TO_STEP[new_step_idx]
-    new_oct = octave + wraps
-    return new_step, new_oct
+    offset = -diatonic_steps if direction == 'down' else diatonic_steps
+    wraps, index = divmod(STEP_TO_INDEX[step] + offset, 7)
+    return INDEX_TO_STEP[index], octave + wraps
+
 
 def required_alter_for_interval(base_step, base_oct, base_alter, ivl_name, direction):
-    d_steps, semis = INTERVAL_TABLE[ivl_name]
-    if direction == 'down':
-        semis = -semis
-    base_midi = midi_of(base_step, base_oct, base_alter)
-    target_midi = base_midi + semis
-    tgt_step, tgt_oct = diatonic_advance(base_step, base_oct, d_steps, direction)
-    natural_midi = midi_of(tgt_step, tgt_oct, 0)
-    alter = target_midi - natural_midi
-    if alter < -2 or alter > 2:
+    steps, semitones = INTERVAL_TABLE[ivl_name]
+    target_midi = midi_of(base_step, base_oct, base_alter) + (semitones if direction == 'up' else -semitones)
+    step, octave = diatonic_advance(base_step, base_oct, steps, direction)
+    alter = target_midi - midi_of(step, octave, 0)
+    if not -2 <= alter <= 2 or not 0 <= octave <= 9:
         return None, None, None
-    return tgt_step, tgt_oct, int(alter)
+    return step, octave, alter
+
 
 def duration_val(note):
-    d = note.findtext('duration')
+    text = note.findtext('duration')
+    if text is None and note.find('grace') is not None:
+        return 0
     try:
-        return int(d) if d is not None else None
-    except Exception:
-        return None
+        value = int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Interval template notes and timing elements need integral durations.') from exc
+    if value <= 0:
+        raise ValueError('Interval template durations must be positive.')
+    return value
+
 
 def note_type(note):
     return (note.findtext('type') or '').strip().lower()
 
+
 def voice_id(note):
-    v = note.findtext('voice')
-    return v.strip() if v else '1'
+    return (note.findtext('voice') or '1').strip()
+
 
 def collect_events_by_measure(part):
     measures = []
-    for meas in part.findall('measure'):
-        events = []
-        time = 0
-        for el in list(meas):
-            tag = el.tag
-            if tag == 'note':
-                d = duration_val(el) or 0
-                ev = {
-                    'note': el,
-                    'onset': time,
-                    'dur': d,
-                    'type': note_type(el),
-                    'voice': voice_id(el),
-                    'pitch': get_pitch(el) if note_is_pitched(el) else None
-                }
-                events.append(ev)
-                time += d
-            elif tag == 'forward':
-                d = el.findtext('duration')
-                try: time += int(d) if d is not None else 0
-                except: pass
-            elif tag == 'backup':
-                d = el.findtext('duration')
-                try: time -= int(d) if d is not None else 0
-                except: pass
+    for measure in part.findall('measure'):
+        events, time, previous_onset = [], 0, 0
+        for element in measure:
+            if element.tag == 'note':
+                duration = duration_val(element)
+                chord_tone = element.find('chord') is not None
+                onset = previous_onset if chord_tone else time
+                events.append({'note': element, 'onset': onset, 'dur': duration,
+                               'type': note_type(element), 'voice': voice_id(element),
+                               'pitch': get_pitch(element)})
+                if not chord_tone:
+                    previous_onset = time
+                    time += duration
+            elif element.tag in ('forward', 'backup'):
+                time += duration_val(element) * (-1 if element.tag == 'backup' else 1)
+                if time < 0:
+                    raise ValueError(f'Measure {measure.get("number", "?")} rewinds before its start.')
         measures.append(events)
     return measures
 
+
 def pair_whole_with_quarter(measure_events):
-    pairs = []
-    by_onset = {}
-    for ev in measure_events:
-        by_onset.setdefault(ev['onset'], []).append(ev)
-    onsets = sorted(by_onset.keys())
-    for t in onsets:
-        group = by_onset[t]
-        bases = [e for e in group if e['type'] == 'whole' and e['pitch']]
-        targets = [e for e in group if e['type'] == 'quarter' and e['pitch']]
-        for b in bases:
-            cand = None
-            for tgt in targets:
-                if tgt['voice'] != b['voice']:
-                    cand = tgt; break
-            if cand is None:
-                for t2 in onsets:
-                    if t2 > t:
-                        for ev2 in by_onset[t2]:
-                            if ev2['type'] == 'quarter' and ev2['pitch'] and ev2['voice'] != b['voice']:
-                                cand = ev2; break
-                    if cand: break
-            if cand is not None:
-                pairs.append((b, cand))
+    """Require unambiguous simultaneous pairs in separate voices."""
+    bases = [event for event in measure_events if event['type'] == 'whole' and event['pitch']]
+    targets = [event for event in measure_events if event['type'] == 'quarter' and event['pitch']]
+    pairs, used = [], set()
+    for base in bases:
+        candidates = [target for target in targets
+                      if target['onset'] == base['onset'] and target['voice'] != base['voice']
+                      and id(target['note']) not in used]
+        if len(candidates) != 1:
+            raise ValueError(f'Expected one quarter-note target in a different voice at onset {base["onset"]}; found {len(candidates)}.')
+        target = candidates[0]
+        used.add(id(target['note']))
+        pairs.append((base, target))
+    if len(used) != len(targets):
+        raise ValueError('Template contains quarter-note targets without a simultaneous whole-note base.')
     return pairs
 
-def append_profile_to_credit_words(root, profile_name: str):
-    if not profile_name: return 0
-    prof = profile_name.strip()
-    if not prof: return 0
-    credits = root.findall('credit')
-    if credits:
-        for cr in credits:
-            cw = cr.find('credit-words')
-            if cw is not None:
-                base = (cw.text or '').strip() or 'Intervals'
-                if '(Profile:' not in base:
-                    cw.text = f'{base} (Profile: {prof})'
-                return 1
-    credit = ET.Element('credit'); credit.set('page','1')
-    cw = ET.SubElement(credit, 'credit-words')
-    cw.text = f'Intervals (Profile: {prof})'
-    root.insert(0, credit)
+
+def append_profile_to_credit_words(root, profile_name):
+    profile = profile_name.strip()
+    if not profile:
+        return 0
+    credit_words = root.find('credit/credit-words')
+    if credit_words is None:
+        credit = ET.Element('credit', {'page': '1'})
+        credit_words = ET.SubElement(credit, 'credit-words')
+        children = list(root)
+        position = next((i for i, child in enumerate(children) if child.tag in ('part-list', 'part')), len(children))
+        root.insert(position, credit)
+    base = (credit_words.text or 'Hören und Notieren').split(' (Profile:')[0].strip()
+    credit_words.text = f'{base} (Profile: {profile})'
     return 1
 
-def main():
-    ap = argparse.ArgumentParser(description='Intervals generator with tags and profile title.')
-    ap.add_argument('--input', required=True)
-    ap.add_argument('--output', required=True)
-    ap.add_argument('--set', default='m2,M2,m3,M3,P4,TT,P5,m6,M6,m7,M7,P8')
-    ap.add_argument('--direction', default='both', choices=['up','down','both'])
-    ap.add_argument('--position-tag', default='up', choices=['up','down','auto'],
-                    help='Force the 2nd note above/below the base (default up)')
-    ap.add_argument('--accidental-tags', default='',
-                    help='Comma from {natural,sharp,flat} for the 2nd note; empty=allow all')
-    ap.add_argument('--resample-attempts', type=int, default=50)
-    ap.add_argument('--require-tag-match', type=str, default='true')
-    ap.add_argument('--seed', type=int, default=None)
-    ap.add_argument('--profile-name', default='', help='Append (Profile: NAME) to <credit-words>')
-    args = ap.parse_args()
 
-    if args.seed is not None:
-        random.seed(args.seed)
+def generate_intervals(root, *, interval_set=None, direction='both', position_tag='auto',
+                       accidental_tags=None, on_unsatisfiable='adjust-base', seed=None,
+                       profile_name=''):
+    intervals = list(dict.fromkeys(INTERVAL_TABLE if interval_set is None else interval_set))
+    tags = list(dict.fromkeys(TAG_TO_ALTER if accidental_tags is None else accidental_tags))
+    if not intervals or any(name not in INTERVAL_TABLE for name in intervals):
+        raise ValueError('Interval set must contain supported names: ' + ', '.join(INTERVAL_TABLE))
+    if not tags or any(tag not in TAG_TO_ALTER for tag in tags):
+        raise ValueError('Accidental tags must contain natural, sharp and/or flat.')
+    if direction not in ('up', 'down', 'both') or position_tag not in ('up', 'down', 'auto'):
+        raise ValueError('Invalid interval direction or position tag.')
+    if position_tag != 'auto' and direction != 'both' and position_tag != direction:
+        raise ValueError('Direction conflicts with position-tag; use position-tag=auto or matching directions.')
+    if on_unsatisfiable not in ('adjust-base', 'error'):
+        raise ValueError('on-unsatisfiable must be adjust-base or error.')
+    directions = [position_tag] if position_tag != 'auto' else (['up', 'down'] if direction == 'both' else [direction])
+    allowed_alters = {TAG_TO_ALTER[tag] for tag in tags}
+    rng = random.Random(seed)
 
-    interval_set = [s for s in parse_csv_list(args.set) if s in INTERVAL_TABLE]
-    if not interval_set:
-        interval_set = list(INTERVAL_TABLE.keys())
+    def candidates_for(base):
+        candidates = []
+        for name in intervals:
+            for travel in directions:
+                target = required_alter_for_interval(*base, name, travel)
+                if target[0] is not None and target[2] in allowed_alters:
+                    candidates.append((name, travel, target))
+        return candidates
 
-    tags = parse_csv_list(args.accidental_tags)
-    if not tags:
-        allowed_alters = [0,1,-1]
-    else:
-        allowed_alters = []
-        if 'natural' in tags: allowed_alters.append(0)
-        if 'sharp'   in tags: allowed_alters.append(1)
-        if 'flat'    in tags: allowed_alters.append(-1)
-
-    directions = ['up','down'] if args.direction == 'both' else [args.direction]
-    if args.position_tag in ('up','down'):
-        directions = [args.position_tag]
-
-    require_match = (str(args.require_tag_match).strip().lower() in ('1','true','yes','y'))
-
-    tree = ET.parse(args.input); root = tree.getroot()
-
-    if args.profile_name:
-        append_profile_to_credit_words(root, args.profile_name)
-
-    changed = 0
+    plans = []
     for part in root.findall('part'):
-        measures = collect_events_by_measure(part)
-        for evs in measures:
-            pairs = pair_whole_with_quarter(evs)
-            for base_ev, tgt_ev in pairs:
-                base_step, base_oct, base_alt = base_ev['pitch']
-                candidates = [(ivl, d) for ivl in interval_set for d in directions]
-                random.shuffle(candidates)
-                chosen = None; tries = 0
-                while candidates and tries < args.resample_attempts:
-                    ivl, direc = candidates.pop(); tries += 1
-                    tgt = required_alter_for_interval(base_step, base_oct, base_alt, ivl, direc)
-                    if tgt == (None, None, None): continue
-                    tgt_step, tgt_oct, tgt_alter = tgt
-                    if tgt_alter in allowed_alters:
-                        chosen = (tgt_step, tgt_oct, tgt_alter); break
-                if chosen is None and not require_match:
-                    for ivl in interval_set:
-                        for direc in directions:
-                            tgt = required_alter_for_interval(base_step, base_oct, base_alt, ivl, direc)
-                            if tgt != (None, None, None):
-                                chosen = tgt; break
-                        if chosen: break
-                if chosen is not None:
-                    s,o,a = chosen
-                    set_pitch(tgt_ev['note'], s,o,a)
-                    clear_explicit_accidental(tgt_ev['note'])
-                    changed += 1
+        for measure_index, events in enumerate(collect_events_by_measure(part), 1):
+            for base_event, target_event in pair_whole_with_quarter(events):
+                original_base = base_event['pitch']
+                base = original_base
+                candidates = candidates_for(base)
+                if not candidates and on_unsatisfiable == 'adjust-base':
+                    # Minimal accidental change; preserve the base's staff position and octave.
+                    alterations = sorted(TAG_TO_ALTER.values(), key=lambda alter: (abs(alter - original_base[2]), abs(alter), alter))
+                    for alteration in alterations:
+                        trial_base = original_base[:2] + (alteration,)
+                        candidates = candidates_for(trial_base)
+                        if candidates:
+                            base = trial_base
+                            break
+                if not candidates:
+                    raise ValueError(f'No valid interval in part {part.get("id", "?")}, measure {measure_index}, onset {base_event["onset"]}, base {original_base}. Change constraints or use --on-unsatisfiable adjust-base.')
+                name, travel, target = rng.choice(candidates)
+                plans.append((base_event['note'], target_event['note'], base, target, name, travel, base != original_base))
+    if not plans:
+        raise ValueError('Template contains no whole-note/quarter-note interval pairs.')
 
-    tree.write(args.output, encoding='utf-8', xml_declaration=True)
-    print(f'Intervals: wrote {args.output}; changed {changed} targets with tag/position-compliant accidentals.')
+    # Do not mutate anything until every exercise has a feasible answer.
+    for base_note, target_note, base, target, name, travel, _ in plans:
+        set_pitch(base_note, *base)
+        set_pitch(target_note, *target)
+        base_note.attrib.pop('print-object', None)
+        target_note.attrib.pop('print-object', None)
+        written_base, written_target = get_pitch(base_note), get_pitch(target_note)
+        sign = 1 if travel == 'up' else -1
+        distance = midi_of(*written_target) - midi_of(*written_base)
+        letter_distance = ((written_target[1] - written_base[1]) * 7
+                           + STEP_TO_INDEX[written_target[0]] - STEP_TO_INDEX[written_base[0]])
+        if (distance != sign * INTERVAL_TABLE[name][1]
+                or letter_distance != sign * INTERVAL_TABLE[name][0]
+                or written_target[2] not in allowed_alters):
+            raise ValueError('Generated interval failed pitch, spelling or accidental validation.')
+    if profile_name:
+        append_profile_to_credit_words(root, profile_name)
+    return {'changed': len(plans), 'adjusted_bases': sum(plan[-1] for plan in plans)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--set', default=','.join(INTERVAL_TABLE))
+    parser.add_argument('--direction', default='both', choices=['up', 'down', 'both'])
+    parser.add_argument('--position-tag', default='auto', choices=['up', 'down', 'auto'])
+    parser.add_argument('--accidental-tags', default='natural,sharp,flat')
+    parser.add_argument('--on-unsatisfiable', default='adjust-base', choices=['adjust-base', 'error'],
+                        help='Adjust the base accidental minimally, or fail without writing output.')
+    parser.add_argument('--resample-attempts', type=int, default=None,
+                        help='Deprecated: all feasible candidates are now enumerated.')
+    parser.add_argument('--require-tag-match', default='true',
+                        help='Deprecated: constraints are always enforced.')
+    parser.add_argument('--seed', type=int)
+    parser.add_argument('--profile-name', default='')
+    args = parser.parse_args()
+    try:
+        if args.require_tag_match.lower() not in ('true', '1', 'yes', 'y'):
+            raise ValueError('require-tag-match=false is no longer supported; use --on-unsatisfiable adjust-base.')
+        if args.resample_attempts is not None and args.resample_attempts <= 0:
+            raise ValueError('resample-attempts must be positive.')
+        tree = parse_score(args.input)
+        result = generate_intervals(tree.getroot(), interval_set=parse_csv_list(args.set),
+                                    direction=args.direction, position_tag=args.position_tag,
+                                    accidental_tags=parse_csv_list(args.accidental_tags),
+                                    on_unsatisfiable=args.on_unsatisfiable, seed=args.seed,
+                                    profile_name=args.profile_name)
+        write_tree(tree, args.output)
+    except (ValueError, ET.ParseError, OSError) as exc:
+        parser.error(str(exc))
+    print(f'Intervals: generated {result["changed"]} validated targets; adjusted {result["adjusted_bases"]} base accidentals. Wrote {args.output}')
+
 
 if __name__ == '__main__':
     main()

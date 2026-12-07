@@ -1,338 +1,183 @@
-# Übungsblatt Generator Toolkit
+# Gehörtest: ear-training worksheets
 
-https://AdrianArtacho.github.io/teach_gehoertest/
+Create a visible solution score and a student Arbeitsblatt for scales, intervals,
+chords, and rhythm from MusicXML templates.
 
-A small toolkit to build ear‑training worksheets (`Übungsblatt`) and student versions (`Arbeitsblatt`) from MusicXML templates. It produces four sections:
+[Open the web generator](https://AdrianArtacho.github.io/teach_gehoertest/).
+The web app runs locally in the browser; uploaded scores are not sent to a server.
+To use it from a checkout, run `python3 -m http.server 8000` and open
+`http://localhost:8000`. The older single-file HTML URL redirects to `index.html`.
 
-- **Scales** (`Hoeren_scales.musicxml`)
-- **Intervals** (`Hoeren_intervals.musicxml`)
-- **Chords** (`Hoeren_chords.musicxml`)
-- **Rhythm** (`Hoeren_rhythm.musicxml`)
+## Python quick start
 
-The toolkit is **profile‑able** via YAML, deterministic with a seed, and generates **Arbeitsblatt** variants automatically (including a special pipeline for scales).
-
-![img/gui.png](img/gui.png)
-
----
-
-## Quick Start
-
-1) Put your templates in `sibelius/` (or any folder you like) and point the YAML to them:
-
-```
-sibelius/Hoeren_scales.musicxml
-sibelius/Hoeren_intervals.musicxml
-sibelius/Hoeren_chords.musicxml
-sibelius/Hoeren_rhythm.musicxml
-```
-
-2) Edit `uebungsblatt.yaml` (see schema below).
-
-3) Generate everything:
+Requires Python 3.10+ and PyYAML. No notation application is needed for generation.
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 python uebungsblatt_cli.py --config uebungsblatt.yaml
+python uebungsblatt_cli.py --config uebungsblatt.yaml --profile EC8
 ```
 
-This will create:
+Open the resulting MusicXML in MuseScore, Sibelius, Dorico, or another compatible
+notation application to play, edit, or export PDF. Each selected section produces
+these pairs in `OUT/`:
 
-```
-OUT/
-  Hoeren_scales.musicxml
-  Hoeren_scales_arbeitsblatt.musicxml
-  Hoeren_intervals.musicxml
-  Hoeren_intervals_arbeitsblatt.musicxml
-  Hoeren_chords.musicxml
-  Hoeren_chords_arbeitsblatt.musicxml
-  Hoeren_rhythm.musicxml
-  Hoeren_rhythm_arbeitsblatt.musicxml
-```
+| Solution score | Student worksheet |
+| --- | --- |
+| `Hoeren_scales.musicxml` | `Hoeren_scales_arbeitsblatt.musicxml` |
+| `Hoeren_intervals.musicxml` | `Hoeren_intervals_arbeitsblatt.musicxml` |
+| `Hoeren_chords.musicxml` | `Hoeren_chords_arbeitsblatt.musicxml` |
+| `Hoeren_rhythm.musicxml` | `Hoeren_rhythm_arbeitsblatt.musicxml` |
 
----
+The solution contains the visible answers. Student sheets keep scale anchors,
+interval starting notes, and chord bass prompts; rhythm student sheets are blank.
+The default `hide` mode preserves playback and hidden answer data. Distribute PDF
+or printed worksheets when students should not be able to reveal that data.
 
-## Requirements
+All sections are generated in a temporary directory before the CLI replaces its
+output files. A generation failure preserves the previous set; unrelated files
+are never deleted. Files for omitted sections are left alone. Filesystem failures
+during the final replacement are not a transactional rollback of the whole set.
 
-- Python 3.9+
-- `PyYAML` (for the CLI): `pip install pyyaml`
-- A notation app that supports MusicXML (MuseScore, Dorico, Finale, Sibelius, …). Toolkit decisions were tested to be **MuseScore‑friendly** (e.g., using `print-object="no"` and `<forward>` where needed).
+## Configuration
 
----
-
-## Repository Layout (expected)
-
-```
-.
-├─ uebungsblatt_cli.py           # Main orchestrator
-├─ generate_scales.py            # Scales generator (single voice)
-├─ generate_intervals.py         # Intervals generator
-├─ generate_chords.py            # Chords generator
-├─ generate_rhythms.py           # Rhythms generator
-├─ make_arbeitsblatt.py          # Post‑processor to create worksheets
-├─ uebungsblatt.yaml             # Config + (optional) profiles
-└─ sibelius/
-   ├─ Hoeren_scales.musicxml
-   ├─ Hoeren_intervals.musicxml
-   ├─ Hoeren_chords.musicxml
-   └─ Hoeren_rhythm.musicxml
-```
-
-> You can rename/move templates; just update `inputs:` in the YAML.
-
----
-
-## YAML Configuration (schema & example)
+Paths are relative to the YAML file, including `outdir`. Absolute paths also work.
+Unknown profiles, settings, invalid options, or incompatible templates fail with
+an error instead of silently falling back. Omit an input to skip that section.
 
 ```yaml
-outdir: OUT            # Where to write all outputs
-seed: 42               # Global RNG seed (determinism across runs)
-what: all              # (optional) not used by current CLI; reserved
-
+outdir: OUT
+seed: 42
 inputs:
   scales: sibelius/Hoeren_scales.musicxml
   intervals: sibelius/Hoeren_intervals.musicxml
   chords: sibelius/Hoeren_chords.musicxml
   rhythms: sibelius/Hoeren_rhythm.musicxml
-
-# --- Section knobs ---
-
 scales:
-  placeholders: [E4, E5]         # Pitches eligible for randomization (letter+octave)
-  accidentals: [sharp, flat, natural]  # Allowed set for randomization
-
+  accidental_tags: [natural, sharp, flat]
+  alter_ratio: 0.3
 intervals:
   set: [m2, M2, m3, M3, P4, TT, P5, m6, M6, m7, M7, P8]
-  direction: both                # up | down | both
-
+  direction: both
+  position_tag: auto
+  accidental_tags: [natural, sharp, flat]
+  on_unsatisfiable: adjust-base
 chords:
-  triads: [maj, min, dim]        # subset of maj/min/dim/aug
-  inversion: random              # root | first | second | random
-
+  triads: [maj, min, dim]
+  inversion: random
 rhythms:
-  note_prob: 0.7                 # (if used by your local generator)
-
-# --- Worksheet behavior (Arbeitsblatt) ---
-
+  note_prob: 0.7
 worksheet:
-  scales: hide                   # hide | delete  (scales uses `hide`: make accidentals invisible)
-  intervals: hide                # hide quarters or delete quarters
-  chords: hide                   # hide or delete upper staff (or <chord/> fallback)
-  rhythms: hide                  # produce a blank page (see details below)
-
-# Optional profiles to override any subset of the above
-profiles:
-  easy:
-    seed: 11
-    scales:
-      accidentals: [natural]
-    intervals:
-      set: [M2, m3, P4, P5]
-      direction: up
-
-  exam:
-    seed: 99
-    scales:
-      placeholders: [E4, E5]
-      accidentals: [sharp, flat, natural]
-    intervals:
-      set: [m2, M2, m3, M3, P4, TT, P5, m6, M6, m7, M7, P8]
-      direction: both
+  scales: hide
+  intervals: hide
+  chords: hide
+  rhythms: hide
 ```
 
-Use a profile:
+Profiles override these settings. The supplied EC1–EC12 profiles constrain
+interval direction and target accidental. EC1, EC2, and EC3 additionally specify
+18, 36, and 60 altered notes out of the 60 eligible scale notes. Their names are
+printed in all four section titles. In the web app, the profile-name field is a
+label; choose the musical settings with the controls.
+
+### Scales
+
+Each measure's first, last, and highest written note are protected anchors.
+The apex is selected by letter and octave, so changing accidentals does not move
+it. Anchors are natural by default. The solution shows every pitch; the student
+sheet shows only anchors.
+
+`alter_ratio` is the fraction of eligible notes assigned a nonzero accidental;
+`alter_count` instead requests an exact count and takes precedence. Ratios round
+to the nearest count, with halves rounded up. Unselected eligible notes are
+natural. `natural` is the baseline, not a random outcome that reduces the quota.
+Natural-only requires a zero quota. With no explicit quota, all eligible notes
+are altered when sharp/flat is allowed, and natural-only produces zero alterations.
+
+Optional `placeholders: [F4, G4]` restricts the pool by letter and octave. The old
+`[E4, E5]` restriction is incompatible with the supplied template because those
+notes are all anchors; it now fails clearly. Optional `anchors`, `target_voice`,
+`target_staff`, `force_anchors_natural`, and `hide_articulations` are supported by
+the Python pipeline. Voice/staff selectors apply to the generated and student
+versions consistently. `accidentals` remains a legacy alias for `accidental_tags`.
+
+These are accidental-dictation patterns, not a named major/minor-scale generator.
+
+### Intervals
+
+Each whole-note base is paired with exactly one simultaneous pitched quarter note
+in another voice. Malformed or ambiguous pairs are rejected. `TT` uses diminished
+fifth spelling; the other names specify both diatonic size and semitone distance.
+
+`position_tag: auto` follows `direction: up | down | both`. Explicit `up` or `down`
+restricts `both`; a contradictory explicit direction is rejected. Candidate notes
+must satisfy the requested interval, direction, and target accidental.
+
+For a fixed base, some combinations have no valid answer. `on_unsatisfiable` is:
+
+- `adjust-base` (default): preserve the base letter/octave and try the smallest
+  accidental change among natural, sharp, and flat. Report the adjustment count.
+- `error`: preserve the template base and fail without producing an unchecked set.
+
+Every resulting pair is validated. An impossible request never keeps the old
+answer or silently relaxes the requested target constraints.
+
+### Chords
+
+Every complete chord event is replaced with a diatonically spelled triad.
+Allowed qualities are `maj`, `min`, `dim`, and `aug`; inversions are `root`, `first`,
+`second`, or `random`. Both YAML settings are forwarded to the generator.
+
+For the supplied grand-staff template, the bass prompt remains fixed. The chord
+root is inferred from that bass and the selected inversion; the upper triad is
+placed in close position near the original register. For a single-staff template,
+the existing lowest chord tone serves as the fixed bass. Chord generation replaces
+all old upper tones and clears stale accidental glyphs.
+
+### Rhythm
+
+`note_prob` controls the probability that a rhythmic event sounds: `0` gives all
+rests and `1` all notes. Template durations, augmentation dots, and tuplets are
+preserved. Existing ties remain only when their endpoints are valid sounding
+notes; broken ties are removed from both ends. The generator varies note/rest
+patterns, not the template's duration vocabulary.
+
+### Worksheet actions
+
+- `hide` retains musical timing and playback while hiding answers and their marks.
+- Interval/chord `delete` removes answer notes and preserves the MusicXML cursor
+  using forwards where necessary; other voices stay in place.
+- Rhythm `delete` converts events to rests, preserving dots and tuplet notation.
+- Scale `delete` is equivalent to `hide`, retaining the listening phrase.
+
+## Reproducibility and web behavior
+
+A seed, template, settings, and generator version determine an output. Change the
+seed for another set. Python and JavaScript use different random-number generators;
+the same seed does not promise identical scores across the two implementations.
+Both follow the same musical constraints and generate fresh chords and rhythms.
+
+Web downloads remain available when switching windows. A successful new result
+replaces links for that section; a failed Generate ALL does not publish a partial
+set. Keep `index.html`, `generator.js`, `app.js`, and `sibelius/` together when hosting.
+
+Random selection does not promise balanced coverage of every interval or equal
+difficulty between sets. Select narrower settings and review the visible solutions
+for the intended teaching level.
+
+## Verification
 
 ```bash
-python uebungsblatt_cli.py --config uebungsblatt.yaml --profile exam
+python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
----
+The tests cover all supplied profiles, exhaustive interval arithmetic, chord
+qualities/inversions, 100 rhythm seeds, worksheet timing, option forwarding,
+reproducibility, invalid inputs, and preservation of previous outputs on failure.
+Browser test instructions are in `tests/README.md`.
 
-## CLI (`uebungsblatt_cli.py`)
-
-The CLI reads the YAML, calls each generator, and then calls `make_arbeitsblatt.py` to produce the corresponding worksheet. It also **auto‑creates the scales Arbeitsblatt from the Übungsblatt** using the “hide accidentals” rule.
-
-**Command:**
-
-```bash
-python uebungsblatt_cli.py --config uebungsblatt.yaml [--profile NAME]
-```
-
-### What the CLI does per section
-
-- **Scales**
-  
-  1. `generate_scales.py` → `OUT/Hoeren_scales.musicxml`
-     - Single‑voice input & output.
-     - Randomizes accidentals for configured placeholders.
-     - **First E4** and **last E5** are **forced natural** and **excluded** from randomization.
-  2. `make_arbeitsblatt.py --mode scales --action hide`
-     - Takes the Übungsblatt output as input.
-     - Makes **all accidentals invisible** (and inserts invisible accidentals if only `<alter>` is present).
-
-- **Intervals**
-  
-  - `generate_intervals.py` → Übungsblatt
-  - `make_arbeitsblatt.py --mode intervals` → hide/delete quarters (configurable)
-
-- **Chords**
-  
-  - `generate_chords.py` → Übungsblatt
-  - `make_arbeitsblatt.py --mode chords` → hide/delete upper staff (fallback: `<chord/>` tones)
-
-- **Rhythm**
-  
-  - `generate_rhythms.py` → Übungsblatt
-  - `make_arbeitsblatt.py --mode rhythms`
-    - **Hide:** produces a **blank** page per measure by replacing notes with `<forward>` and removing `<backup>` to avoid timing corruption.
-    - **Delete:** converts pitched notes to rests (keeps timing).
-
----
-
-## Generators — Flags
-
-### `generate_scales.py` (single voice)
-
-```
---input PATH                # MusicXML template
---output PATH               # output file
---accidentals LIST          # e.g. 'sharp,flat,natural'
---placeholders LIST         # e.g. 'E4,E5' (only these pitches randomized)
---seed INT                  # RNG seed for determinism
-```
-
-**Behavior**
-
-- Only pitches listed in `--placeholders` are randomized.
-- Endpoint safety: the **first E4** and **last E5** in the score are **forced natural** and excluded from randomization.
-- Any existing `<accidental>` elements on changed notes are removed (MuseScore renders based on `<alter>`; the Arbeitsblatt step will take care of visibility).
-
-### `generate_intervals.py`, `generate_chords.py`, `generate_rhythms.py`
-
-Your local versions may expose slightly different flags; the CLI passes:
-
-- `--input`, `--output`, `--seed`
-- Intervals: set & direction from YAML
-- Chords: triad set & inversion from YAML
-- Rhythms: any parameters supported by your generator (e.g., `note_prob`).
-
----
-
-## Worksheet Creator — `make_arbeitsblatt.py`
-
-```
---mode {scales,intervals,chords,rhythms}
---action {hide,delete}
---input PATH
---output PATH
-```
-
-### Modes
-
-- **scales / hide**  
-  
-  - Keep playback exactly as in Übungsblatt.
-  - Make **all accidentals invisible** by setting `print-object="no"` on `<accidental>`.
-  - If a note has `<alter>` but no `<accidental>`, add an `<accidental print-object="no">…</accidental>` so **nothing prints**.
-
-- **intervals / hide**  
-  
-  - Hide quarter notes (`print-object="no"`); whole notes remain as prompts.
-
-- **intervals / delete**  
-  
-  - Remove quarter notes entirely.
-
-- **chords / hide**  
-  
-  - Hide upper staff (`<staff>1</staff>`). Fallback: hide notes with `<chord/>` (upper chord tones).
-
-- **chords / delete**  
-  
-  - Delete upper staff. Fallback: delete `<chord/>` notes.
-
-- **rhythms / hide**  
-  
-  - **Blank page output:** remove all `<backup>`; replace each `<note>` with a `<forward>` of equal duration. Avoids timing corruption and draws nothing.
-
-- **rhythms / delete**  
-  
-  - Convert pitched notes to rests; remove beams/flags/stems/notations to reduce clutter.
-
----
-
-## Determinism & Reproducibility
-
-- Set a top‑level `seed:` in YAML (or pass per generator).  
-- Reusing the same **seed + template** yields the same Übungsblatt & Arbeitsblatt pairing.
-
----
-
-## Common Recipes
-
-### Re‑roll only scales with a different seed
-
-```bash
-python generate_scales.py --input sibelius/Hoeren_scales.musicxml \
-  --output OUT/Hoeren_scales.musicxml \
-  --accidentals sharp,flat,natural \
-  --placeholders E4,E5 \
-  --seed 123
-
-python make_arbeitsblatt.py --mode scales --action hide \
-  --input OUT/Hoeren_scales.musicxml \
-  --output OUT/Hoeren_scales_arbeitsblatt.musicxml
-```
-
-### Use the `exam` profile
-
-```bash
-python uebungsblatt_cli.py --config uebungsblatt.yaml --profile exam
-```
-
----
-
-## Troubleshooting
-
-- **Rhythm Arbeitsblatt shows “weird” spacing or corrupt measure warnings**  
-  Ensure you’re on the latest `make_arbeitsblatt.py`. The `rhythms_hide` step now removes **all `<backup>`** and replaces **every `<note>` with `<forward>`** to keep timing consistent with “no drawing.”
-
-- **Accidentals still appear on Scales Arbeitsblatt**  
-  Some notes may only have `<alter>` without `<accidental>`; the script inserts **invisible** accidentals in this case. Verify your notation app honors `print-object="no"` for `<accidental>` (MuseScore does).
-
-- **Chords upper staff didn’t hide**  
-  If your template lacks `<staff>` numbers, the fallback hides notes with `<chord/>` (upper chord tones). If your voicing uses another pattern, share a sample and we can add a custom rule.
-
----
-
-## Notes for MuseScore
-
-- MuseScore renders accidentals from `<pitch><alter>` and from explicit `<accidental>` elements. Making `<accidental>` invisible (`print-object="no"`) **suppresses the glyph** while **keeping playback**.
-- `<forward>` advances time without drawing. Replacing notes/rests with `<forward>` yields **blank measures** that remain valid MusicXML.
-
----
-
-## License
-
-Do whatever works for your classroom. If you publish, a mention is appreciated. 🎵
-
-## 
-
-Install locally:
-
-```bash
-# create venv (only the first time)
-python3 -m venv ./.venv
-
-# actrivate
-source .venv/bin/activate
-```
-
-## Prep & wrap
-
-You still need to do, after generating musicxml files:
-
-- Open with Musescore
-- In musescore, set invisible objects to remain hidden
-- for the rhythm, select all notes/rests and make invisible
-- for the scales, select all alteration symbols and make invisible
-- Save as musescore files
-- (optional) bundle in a .zip for sharing
+The December 2026 fixes were also checked against the official MusicXML 4.0 schema
+and rendered through MuseScore 4. The Python and web student rhythm outputs now
+both retain hidden playback; earlier Python versions removed it.

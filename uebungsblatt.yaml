@@ -7,9 +7,8 @@ inputs:
   chords: sibelius/Hoeren_chords.musicxml
   rhythms: sibelius/Hoeren_rhythm.musicxml
 scales:
-  placeholders:
-  - E4
-  - E5
+  # Randomize non-anchor notes; E4/E5 are anchors in the supplied template.
+  alter_ratio: 0.3
   accidentals:
   - sharp
   - flat
@@ -29,6 +28,8 @@ intervals:
   - M7
   - P8
   direction: both
+  position_tag: auto
+  on_unsatisfiable: adjust-base
   accidental_tags:
   - natural
   - sharp
