@@ -199,6 +199,9 @@ set, including when PDF rendering fails. Regenerating one section removes the
 combined PDF links so they cannot refer to an older set. Keep `index.html`,
 `generator.js`, `app.js`, `pdf-renderer.js`, `vendor/`, and `sibelius/` together when
 hosting. The bundled PDF libraries are pinned; see `tests/README.md` for rebuilding.
+GitHub Pages is published by `.github/workflows/pages.yml` with its source set to
+**GitHub Actions**. The workflow deploys the static app and templates without
+fetching the separate `fertigeTests` collection.
 
 Random selection does not promise balanced coverage of every interval or equal
 difficulty between sets. Select narrower settings and review the visible solutions
