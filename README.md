@@ -3,7 +3,7 @@
 Create a visible solution score and a student Arbeitsblatt for scales, intervals,
 chords, and rhythm from MusicXML templates.
 
-[Open the web generator](https://AdrianArtacho.github.io/teach_gehoertest/).
+[Open the web generator](https://muk-labs.github.io/GehoerBlatt/).
 The web app runs locally in the browser; uploaded scores are not sent to a server.
 Leave **Create PDFs as well** enabled to download printable PDFs alongside the
 editable MusicXML. **Generate ALL** also creates a combined student worksheet and
